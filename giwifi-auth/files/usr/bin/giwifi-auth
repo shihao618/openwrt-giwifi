@@ -813,14 +813,15 @@ def http_request(url, method="GET", headers=None, body=None, timeout=10, iface=N
         conn.close()
 
 
-def _fetch_login_page(ua, iface=None):
+def _fetch_login_page(ua, iface=None, timeout=10):
     url = urllib.parse.urljoin(BASE_URL, LOGIN_PATH)
     # 抓登录页/会话查询是"浏览器行为"：自定义 UA 若非有效浏览器 UA（如"666"），
     # Portal 的 nginx 会直接 403 拒登，此时自动回退 Windows 预设 UA 重试。
     _fallback = UA_PRESETS["windows"]
     for cur_ua in ((ua, _fallback) if ua != _fallback else (ua,)):
         status, headers, body = http_request(
-            url, "GET", headers={"User-Agent": cur_ua}, timeout=10, iface=iface)
+            url, "GET", headers={"User-Agent": cur_ua}, timeout=timeout,
+            iface=iface)
         if status == 403:
             continue
         if not (200 <= status < 300):
@@ -1175,7 +1176,11 @@ def _jitter_interval():
 def cmd_logout(account):
     """注销指定账号下线。返回 0=已下线, 1=注销失败, 2=异常。"""
     try:
-        sid, page_html = _fetch_login_page(account.ua, account.interface)
+        # Logout is the slowest Portal call and regularly needs >10s at the
+        # daily scheduled relogin.  Do not treat a still-processing logout as
+        # an exception; give the session teardown 20s before login.
+        sid, page_html = _fetch_login_page(
+            account.ua, account.interface, timeout=20)
         fields = _parse_login_page(page_html)
         logout_url = urllib.parse.urljoin(BASE_URL, "/gportal/web/authLogout")
         body = urllib.parse.urlencode({
@@ -1195,7 +1200,7 @@ def cmd_logout(account):
         login_url = urllib.parse.urljoin(BASE_URL, LOGIN_PATH)
         status, _, raw = http_request(
             logout_url, "POST", headers=_login_headers(login_url, sid, account.ua),
-            body=body, timeout=10, iface=account.interface)
+            body=body, timeout=20, iface=account.interface)
         if not (200 <= status < 300):
             raise RuntimeError("注销请求失败 HTTP %d" % status)
         try:
@@ -1459,6 +1464,9 @@ def _wait_iface_ready(iface, timeout=30):
     why = "接口未就绪"
     while True:
         ready, why = _iface_ready(iface)
+        if not ready and "没有默认网关" in why:
+            _ensure_default_route(iface)
+            ready, why = _iface_ready(iface)
         if ready:
             return True, ""
         if time.monotonic() >= deadline:
